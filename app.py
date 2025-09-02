@@ -36,6 +36,10 @@ class AllSongsScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.all_songs = []
+        self.filtered_songs = []
+        self.current_page = 1
+        self.page_size = 50
+        self.total_pages = 1
     CSS = """
     AllSongsScreen {
         layout: vertical;
@@ -53,6 +57,26 @@ class AllSongsScreen(Screen):
         margin-left: 2;
         width: 1fr;
         height: 3;
+    }
+    
+    .pagination-container {
+        layout: horizontal;
+        height: auto;
+        padding: 1;
+        background: $surface;
+        align: center middle;
+    }
+    
+    .pagination-info {
+        width: 1fr;
+        text-align: center;
+        content-align: center middle;
+    }
+    
+    .pagination-btn {
+        min-width: 12;
+        height: 3;
+        margin: 0 1;
     }
     
     .songs-container {
@@ -95,6 +119,11 @@ class AllSongsScreen(Screen):
             yield Button("← Back to Main", variant="primary", id="back-btn")
             yield Input(placeholder="Search songs...", id="search-songs")
         
+        with Container(classes="pagination-container"):
+            yield Button("◀ Previous", variant="default", id="prev-btn", classes="pagination-btn")
+            yield Static("Page 1 of 1", id="page-info", classes="pagination-info")
+            yield Button("Next ▶", variant="default", id="next-btn", classes="pagination-btn")
+        
         with ScrollableContainer(classes="songs-container"):
             yield Label("All Cached Songs:", id="songs-header")
             yield Container(id="songs-list")
@@ -105,9 +134,6 @@ class AllSongsScreen(Screen):
         self.load_songs()
     
     def load_songs(self) -> None:
-        songs_list = self.query_one("#songs-list", Container)
-        songs_list.remove_children()
-        
         self.all_songs = []
         if os.path.exists("tracknames.txt"):
             try:
@@ -116,34 +142,80 @@ class AllSongsScreen(Screen):
             except Exception as e:
                 self.all_songs = []
         
-        self.display_songs(self.all_songs)
+        self.filtered_songs = self.all_songs.copy()
+        self.current_page = 1
+        self.update_pagination_info()
+        self.display_current_page()
     
-    def display_songs(self, songs_to_show):
+    def update_pagination_info(self) -> None:
+        if not self.filtered_songs:
+            self.total_pages = 1
+        else:
+            self.total_pages = max(1, (len(self.filtered_songs) + self.page_size - 1) // self.page_size)
+        
+        self.current_page = max(1, min(self.current_page, self.total_pages))
+        
+        page_info = self.query_one("#page-info", Static)
+        total_songs = len(self.filtered_songs)
+        page_info.update(f"Page {self.current_page} of {self.total_pages} ({total_songs} songs)")
+        
+        prev_btn = self.query_one("#prev-btn", Button)
+        next_btn = self.query_one("#next-btn", Button)
+        
+        prev_btn.disabled = self.current_page <= 1
+        next_btn.disabled = self.current_page >= self.total_pages
+    
+    def display_current_page(self) -> None:
         songs_list = self.query_one("#songs-list", Container)
         songs_list.remove_children()
         
-        if songs_to_show:
-            for song in songs_to_show:
-                song_item = SongItem(song)
-                songs_list.mount(song_item)
-        else:
+        if not self.filtered_songs:
             no_songs_msg = Static("No songs found", classes="no-songs")
             songs_list.mount(no_songs_msg)
+            return
+
+        start_idx = (self.current_page - 1) * self.page_size
+        end_idx = min(start_idx + self.page_size, len(self.filtered_songs))
+        
+        current_page_songs = self.filtered_songs[start_idx:end_idx]
+        
+        for song in current_page_songs:
+            song_item = SongItem(song)
+            songs_list.mount(song_item)
     
     def filter_songs(self, search_term: str):
         if not search_term.strip():
-            self.display_songs(self.all_songs)
+            self.filtered_songs = self.all_songs.copy()
         else:
             search_lower = search_term.lower().strip()
-            filtered_songs = []
+            self.filtered_songs = []
             for song in self.all_songs:
                 if search_lower in song.lower():
-                    filtered_songs.append(song)
-            self.display_songs(filtered_songs)
+                    self.filtered_songs.append(song)
+
+        self.current_page = 1
+        self.update_pagination_info()
+        self.display_current_page()
+    
+    def go_to_previous_page(self) -> None:
+        if self.current_page > 1:
+            self.current_page -= 1
+            self.update_pagination_info()
+            self.display_current_page()
+    
+    def go_to_next_page(self) -> None:
+        if self.current_page < self.total_pages:
+            self.current_page += 1
+            self.update_pagination_info()
+            self.display_current_page()
     
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "back-btn":
             self.app.pop_screen()
+        elif event.button.id == "prev-btn":
+            self.go_to_previous_page()
+        elif event.button.id == "next-btn":
+            self.go_to_next_page()
     
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "search-songs":
