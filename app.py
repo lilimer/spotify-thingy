@@ -17,22 +17,25 @@ class SongItem(Static):
     
     def on_click(self) -> None:
         if self.expanded:
-            self.collapse()
+            self.collapse_item()
         else:
-            self.expand()
+            self.expand_item()
     
-    def expand(self) -> None:
+    def expand_item(self) -> None:
         self.expanded = True
         self.update(f"▼ {self.song_name}\n\tsample text")
         self.add_class("expanded")
     
-    def collapse(self) -> None:
+    def collapse_item(self) -> None:
         self.expanded = False
         self.update(f"▶ {self.song_name}")
         self.remove_class("expanded")
 
 
 class AllSongsScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.all_songs = []
     CSS = """
     AllSongsScreen {
         layout: vertical;
@@ -43,23 +46,27 @@ class AllSongsScreen(Screen):
         height: auto;
         padding: 1;
         background: $surface;
+        align: center middle;
+    }
+    
+    #search-songs {
+        margin-left: 2;
+        width: 1fr;
+        height: 3;
     }
     
     .songs-container {
         height: 1fr;
         background: $panel;
         padding: 1;
+        overflow-y: auto;
     }
     
     .song-item {
         width: 100%;
         height: auto;
-        min-height: 3;
-        padding: 1;
-        margin-bottom: 1;
-        background: $surface;
-        border: solid $primary;
-        cursor: pointer;
+        padding: 0 1;
+        margin: 0;
     }
     
     .song-item:hover {
@@ -68,7 +75,10 @@ class AllSongsScreen(Screen):
     
     .song-item.expanded {
         background: $accent 10%;
-        border: solid $accent;
+    }
+    
+    #songs-list {
+        height: auto;
     }
     
     .no-songs {
@@ -83,6 +93,7 @@ class AllSongsScreen(Screen):
         
         with Container(classes="back-container"):
             yield Button("← Back to Main", variant="primary", id="back-btn")
+            yield Input(placeholder="Search songs...", id="search-songs")
         
         with ScrollableContainer(classes="songs-container"):
             yield Label("All Cached Songs:", id="songs-header")
@@ -95,29 +106,48 @@ class AllSongsScreen(Screen):
     
     def load_songs(self) -> None:
         songs_list = self.query_one("#songs-list", Container)
-        
-
         songs_list.remove_children()
         
-        songs = []
+        self.all_songs = []
         if os.path.exists("tracknames.txt"):
             try:
                 with open("tracknames.txt", "r", encoding="utf-8") as f:
-                    songs = [line.strip() for line in f.readlines() if line.strip()]
+                    self.all_songs = [line.strip() for line in f.readlines() if line.strip()]
             except Exception as e:
-                songs = []
+                self.all_songs = []
         
-        if songs:
-            for song in songs:
+        self.display_songs(self.all_songs)
+    
+    def display_songs(self, songs_to_show):
+        songs_list = self.query_one("#songs-list", Container)
+        songs_list.remove_children()
+        
+        if songs_to_show:
+            for song in songs_to_show:
                 song_item = SongItem(song)
                 songs_list.mount(song_item)
         else:
-            no_songs_msg = Static("No cached songs found", classes="no-songs")
+            no_songs_msg = Static("No songs found", classes="no-songs")
             songs_list.mount(no_songs_msg)
+    
+    def filter_songs(self, search_term: str):
+        if not search_term.strip():
+            self.display_songs(self.all_songs)
+        else:
+            search_lower = search_term.lower().strip()
+            filtered_songs = []
+            for song in self.all_songs:
+                if search_lower in song.lower():
+                    filtered_songs.append(song)
+            self.display_songs(filtered_songs)
     
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "back-btn":
             self.app.pop_screen()
+    
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "search-songs":
+            self.filter_songs(event.value)
 
 
 class SpotifyLanguageApp(App):
@@ -227,12 +257,12 @@ class SpotifyLanguageApp(App):
 
     def check_api_connections(self) -> None:
         try:
-            self.genius_connected = genius_ping.ping()
+            self.genius_connected = genius_ping()
         except Exception:
             self.genius_connected = False
         
         try:
-            self.spotify_connected = spotify_ping.ping()
+            self.spotify_connected = spotify_ping()
         except Exception:
             self.spotify_connected = False
     
