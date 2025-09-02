@@ -1,11 +1,13 @@
 from datetime import datetime
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal, Vertical, ScrollableContainer
-from textual.widgets import Header, Footer, Static, Button, Input, Label, Collapsible
+from textual.widgets import Header, Footer, Static, Button, Input, Label, Collapsible, ProgressBar
 from textual.reactive import reactive
 from textual.screen import Screen
+from textual.timer import Timer
 import os
-from main import spotify_ping, genius_ping
+import threading
+from main import spotify_ping, genius_ping, refresh_track_cache
 
 
 class SongItem(Static):
@@ -32,6 +34,92 @@ class SongItem(Static):
         self.remove_class("expanded")
 
 
+class ProgressScreen(Screen):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.progress = 0
+        self.total = 0
+        self.status_text = "Starting..."
+        self.cancelled = False
+        
+    CSS = """
+    ProgressScreen {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.5);
+    }
+    
+    .progress-container {
+        width: 60;
+        height: 10;
+        background: $surface;
+        border: solid $primary;
+        padding: 2;
+    }
+    
+    .progress-title {
+        text-style: bold;
+        text-align: center;
+        margin-bottom: 1;
+        color: $text;
+    }
+    
+    .progress-status {
+        text-align: center;
+        margin-bottom: 1;
+        color: $text-muted;
+    }
+    
+    .progress-bar {
+        margin-bottom: 2;
+    }
+    
+    .cancel-container {
+        text-align: center;
+    }
+    """
+    
+    def compose(self) -> ComposeResult:
+        with Container(classes="progress-container"):
+            yield Static("Refreshing Track Cache", classes="progress-title")
+            yield Static(self.status_text, id="progress-status", classes="progress-status")
+            yield ProgressBar(total=100, id="progress-bar", classes="progress-bar")
+            with Container(classes="cancel-container"):
+                yield Button("Cancel", variant="error", id="cancel-btn")
+    
+    def update_progress(self, current: int, total: int, status: str):
+        if self.cancelled:
+            return
+            
+        self.progress = current
+        self.total = total
+        self.status_text = status
+        
+        progress_bar = self.query_one("#progress-bar", ProgressBar)
+        status_widget = self.query_one("#progress-status", Static)
+        
+        if total > 0:
+            percentage = (current / total) * 100
+            progress_bar.update(progress=percentage)
+            status_widget.update(f"{status} ({current}/{total} tracks)")
+        else:
+            status_widget.update(status)
+    
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel-btn":
+            self.cancel_operation()
+    
+    def action_cancel(self) -> None:
+        self.cancel_operation()
+    
+    def cancel_operation(self) -> None:
+        self.cancelled = True
+        status_widget = self.query_one("#progress-status", Static)
+        status_widget.update("Cancelling...")
+        self.app.pop_screen()
+
+
 class AllSongsScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -54,7 +142,7 @@ class AllSongsScreen(Screen):
     }
     
     #search-songs {
-        margin-left: 2;
+        margin-left: 1;
         width: 1fr;
         height: 3;
     }
@@ -74,7 +162,7 @@ class AllSongsScreen(Screen):
     }
     
     .pagination-btn {
-        min-width: 12;
+        min-width: 10;
         height: 3;
         margin: 0 1;
     }
@@ -113,8 +201,6 @@ class AllSongsScreen(Screen):
     """
     
     def compose(self) -> ComposeResult:
-        yield Header()
-        
         with Container(classes="back-container"):
             yield Button("← Back to Main", variant="primary", id="back-btn")
             yield Input(placeholder="Search songs...", id="search-songs")
@@ -226,6 +312,41 @@ class SpotifyLanguageApp(App):
     CSS = """
     Screen {
         layout: vertical;
+        background: $background;
+    }
+    
+    .main-content {
+        layout: vertical;
+        padding: 1;
+        height: auto;
+        background: $background;
+    }
+    
+    .title-section {
+        height: auto;
+        text-align: center;
+        padding: 1 0;
+        background: $primary;
+        color: $text;
+        margin-bottom: 1;
+    }
+    
+    .title-text {
+        text-style: bold;
+        content-align: center middle;
+        color: white;
+    }
+    
+    .subtitle-text {
+        content-align: center middle;
+        color: $text-muted;
+        margin-top: 1;
+    }
+    
+    .info-grid {
+        layout: horizontal;
+        height: auto;
+        margin-bottom: 1;
     }
     
     .status-container {
@@ -233,19 +354,9 @@ class SpotifyLanguageApp(App):
         height: auto;
         padding: 1;
         background: $surface;
-        width: 100%;
-    }
-    
-    .status-item {
-        margin-bottom: 1;
-    }
-    
-    .connected {
-        color: $success;
-    }
-    
-    .disconnected {
-        color: $error;
+        width: 1fr;
+        margin-right: 1;
+        border: solid $primary;
     }
     
     .stats-container {
@@ -253,41 +364,111 @@ class SpotifyLanguageApp(App):
         height: auto;
         padding: 1;
         background: $surface;
-        width: 100%;
+        width: 1fr;
+        margin-left: 1;
+        border: solid $accent;
+    }
+    
+    .section-title {
+        text-style: bold;
+        color: $text;
+        margin-bottom: 1;
+        text-align: center;
+        background: $primary 20%;
+        padding: 0 1;
+    }
+    
+    .status-item {
+        margin-bottom: 0;
+        padding: 0;
+        background: $panel;
     }
     
     .stats-item {
-        margin-bottom: 1;
+        margin-bottom: 0;
+        padding: 0;
+        background: $panel;
+        text-align: center;
+    }
+    
+    .connected {
+        color: $success;
+        text-style: bold;
+    }
+    
+    .disconnected {
+        color: $error;
+        text-style: bold;
     }
     
     .controls-container {
         layout: vertical;
         padding: 1;
         height: auto;
+        background: $surface;
+        border: solid $accent;
+        margin-top: 1;
+    }
+    
+    .controls-title {
+        text-style: bold;
+        color: $text;
+        margin-bottom: 1;
+        text-align: center;
+        background: $accent 20%;
+        padding: 0;
     }
     
     .search-container {
         layout: horizontal;
         height: auto;
-        padding: 1;
+        padding: 0;
+        margin-bottom: 1;
+        background: $panel;
     }
     
     .button-container {
         layout: horizontal;
         height: auto;
-        padding: 1;
+        padding: 0;
+        background: $panel;
+        align: center middle;
     }
     
     Input {
         margin-right: 1;
         height: 3;
         width: 1fr;
+        border: solid $primary;
+    }
+    
+    Input:focus {
+        border: solid $accent;
     }
     
     Button {
-        margin-right: 1;
-        min-width: 15;
+        margin: 0;
+        min-width: 12;
         height: 3;
+    }
+    
+    Button:hover {
+        text-style: bold;
+    }
+    
+    #search-btn {
+        background: $primary;
+        color: white;
+    }
+    
+    #refresh-btn {
+        background: $warning;
+        color: white;
+    }
+    
+    #show-all-btn {
+        background: $success;
+        color: white;
     }
     """
 
@@ -299,27 +480,26 @@ class SpotifyLanguageApp(App):
     lyrics_tracks = reactive(0)
 
     def compose(self) -> ComposeResult:
-        yield Header()
-        
-        with Container(classes="status-container"):
-            yield Label("API Status:", classes="status-item")
-            yield Static("Genius: Disconnected", id="genius-status", classes="status-item disconnected")
-            yield Static("Spotify: Disconnected", id="spotify-status", classes="status-item disconnected")
-        
-        with Container(classes="stats-container"):
-            yield Label("Statistics:", classes="stats-item")
-            yield Static("Total Tracks: 0", id="total-tracks", classes="stats-item")
-            yield Static("Cached Tracks: 0", id="cached-tracks", classes="stats-item")
-            yield Static("Tracks with Lyrics: 0", id="lyrics-tracks", classes="stats-item")
+        with ScrollableContainer(classes="main-content"):
+            with Container(classes="info-grid"):
+                with Container(classes="status-container"):
+                    yield Static("API Connections", classes="section-title")
+                    yield Static("Genius: Disconnected", id="genius-status", classes="status-item disconnected")
+                    yield Static("Spotify: Disconnected", id="spotify-status", classes="status-item disconnected")
+                
+                with Container(classes="stats-container"):
+                    yield Static("Music Library Stats", classes="section-title")
+                    yield Static("Total Tracks: 0", id="total-tracks", classes="stats-item")
+                    yield Static("Cached Tracks: 0", id="cached-tracks", classes="stats-item")
+                    yield Static("Tracks with Lyrics: 0", id="lyrics-tracks", classes="stats-item")
+            with Container(classes="controls-container"):
+                with Container(classes="search-container"):
+                    yield Input(placeholder="Search for language code", id="language-search")
+                    yield Button("Search", variant="primary", id="search-btn")
 
-        with Container(classes="controls-container"):
-            with Container(classes="search-container"):
-                yield Input(placeholder="Search for language...", id="language-search")
-                yield Button("Search", variant="primary", id="search-btn")
-
-            with Container(classes="button-container"):
-                yield Button("Refresh Cache", variant="default", id="refresh-btn")
-                yield Button("Show All Songs", variant="success", id="show-all-btn")
+                with Container(classes="button-container"):
+                    yield Button("Refresh Cache", variant="default", id="refresh-btn")
+                    yield Button("Show All Songs", variant="success", id="show-all-btn")
         
         yield Footer()
 
@@ -409,7 +589,50 @@ class SpotifyLanguageApp(App):
             self.search_language()
 
     def refresh_cache(self) -> None:
-        pass
+        if not self.spotify_connected:
+            self.notify("Spotify not connected!", severity="error")
+            return
+            
+        progress_screen = ProgressScreen()
+        self.push_screen(progress_screen)
+
+        def refresh_worker():
+            cache_generator = refresh_track_cache()
+            if hasattr(cache_generator, '__iter__'):
+                for current, total in cache_generator:
+                    if progress_screen.cancelled:
+                        self.call_from_thread(self.on_refresh_complete, False, "Operation cancelled")
+                        return
+                        
+
+                    self.call_from_thread(
+                        progress_screen.update_progress, 
+                        current, total, "Downloading tracks..."
+                    )
+                
+
+                if progress_screen.cancelled:
+                    self.call_from_thread(self.on_refresh_complete, False, "Operation cancelled")
+                    return
+                
+
+                self.call_from_thread(self.on_refresh_complete, True, "Cache refresh completed!")
+            else:
+                success, message = cache_generator
+                self.call_from_thread(self.on_refresh_complete, success, message)
+        
+        thread = threading.Thread(target=refresh_worker)
+        thread.daemon = True
+        thread.start()
+    
+    def on_refresh_complete(self, success: bool, message: str):
+        self.pop_screen()
+        self.update_statistics()
+
+        if success:
+            self.notify(message, severity="information")
+        else:
+            self.notify(message, severity="error")
 
     def search_language(self) -> None:
         search_input = self.query_one("#language-search", Input)

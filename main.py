@@ -20,12 +20,45 @@ def spotify_ping():
     except Exception:
         return False
 
+
 def genius_ping():
     try:
         artist = genius.search_artist('Andy Shauf', max_songs=0)
         return True
     except Exception:
         return False
+
+
+def refresh_track_cache():
+    if not spotify_ping():
+        return False, "Spotify not connected"
+
+    initial_results = sp.current_user_saved_tracks(limit=1)
+    if not initial_results:
+        return False, "Could not get track count"
+        
+    total_tracks = initial_results['total']
+    
+    tracks_written = 0
+    o = 0
+    
+    with open("tracknames.txt", "w") as f:
+        while True:
+            results = sp.current_user_saved_tracks(offset=o)
+            if not results or not results.get('items'):
+                break
+            
+            for idx, item in enumerate(results['items']):
+                track = item['track']
+                f.write(f"{track['artists'][0]['name']} – {track['name']}\n")
+                tracks_written += 1
+            
+            o += 20
+            if len(results['items']) < 20:
+                break
+
+            yield tracks_written, total_tracks
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Get Spotify tracks by language')
