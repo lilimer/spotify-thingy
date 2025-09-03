@@ -8,6 +8,7 @@ from textual.timer import Timer
 import os
 import threading
 from main import spotify_ping, genius_ping, refresh_track_cache
+from language_cache import LanguageCache
 
 
 class SongItem(Static):
@@ -32,6 +33,92 @@ class SongItem(Static):
         self.expanded = False
         self.update(f"▶ {self.song_name}")
         self.remove_class("expanded")
+
+
+class LanguageProgressScreen(Screen):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.progress = 0
+        self.total = 0
+        self.status_text = "Starting..."
+        self.cancelled = False
+        
+    CSS = """
+    LanguageProgressScreen {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.5);
+    }
+    
+    .progress-container {
+        width: 60;
+        height: 10;
+        background: $surface;
+        border: solid $primary;
+        padding: 2;
+    }
+    
+    .progress-title {
+        text-style: bold;
+        text-align: center;
+        margin-bottom: 1;
+        color: $text;
+    }
+    
+    .progress-status {
+        text-align: center;
+        margin-bottom: 1;
+        color: $text-muted;
+    }
+    
+    .progress-bar {
+        margin-bottom: 2;
+    }
+    
+    .cancel-container {
+        text-align: center;
+    }
+    """
+    
+    def compose(self) -> ComposeResult:
+        with Container(classes="progress-container"):
+            yield Static("Analyzing Languages", classes="progress-title")
+            yield Static(self.status_text, id="language-progress-status", classes="progress-status")
+            yield ProgressBar(total=100, id="language-progress-bar", classes="progress-bar")
+            with Container(classes="cancel-container"):
+                yield Button("Cancel", variant="error", id="cancel-lang-btn")
+    
+    def update_progress(self, current: int, total: int, status: str):
+        if self.cancelled:
+            return
+            
+        self.progress = current
+        self.total = total
+        self.status_text = status
+        
+        progress_bar = self.query_one("#language-progress-bar", ProgressBar)
+        status_widget = self.query_one("#language-progress-status", Static)
+        
+        if total > 0:
+            percentage = (current / total) * 100
+            progress_bar.update(progress=percentage)
+            status_widget.update(f"{status} ({current}/{total} files)")
+        else:
+            status_widget.update(status)
+    
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel-lang-btn":
+            self.cancel_operation()
+    
+    def action_cancel(self) -> None:
+        self.cancel_operation()
+    
+    def cancel_operation(self) -> None:
+        self.cancelled = True
+        status_widget = self.query_one("#language-progress-status", Static)
+        status_widget.update("Cancelling...")
+        self.app.pop_screen()
 
 
 class ProgressScreen(Screen):
@@ -435,6 +522,15 @@ class SpotifyLanguageApp(App):
         align: center middle;
     }
     
+    .button-row {
+        layout: horizontal;
+        height: auto;
+        padding: 0;
+        margin-bottom: 1;
+        background: $panel;
+        align: center middle;
+    }
+    
     Input {
         margin-right: 1;
         height: 3;
@@ -447,7 +543,7 @@ class SpotifyLanguageApp(App):
     }
     
     Button {
-        margin: 0;
+        margin: 0 1;
         min-width: 12;
         height: 3;
     }
@@ -470,6 +566,11 @@ class SpotifyLanguageApp(App):
         background: $success;
         color: white;
     }
+    
+    #analyze-languages-btn {
+        background: $accent;
+        color: white;
+    }
     """
 
 
@@ -478,6 +579,10 @@ class SpotifyLanguageApp(App):
     total_tracks = reactive(0)
     cached_tracks = reactive(0)
     lyrics_tracks = reactive(0)
+    
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.language_cache = LanguageCache()
 
     def compose(self) -> ComposeResult:
         with ScrollableContainer(classes="main-content"):
@@ -492,14 +597,18 @@ class SpotifyLanguageApp(App):
                     yield Static("Total Tracks: 0", id="total-tracks", classes="stats-item")
                     yield Static("Cached Tracks: 0", id="cached-tracks", classes="stats-item")
                     yield Static("Tracks with Lyrics: 0", id="lyrics-tracks", classes="stats-item")
+                    yield Static("Language Cache: 0", id="language-cache", classes="stats-item")
             with Container(classes="controls-container"):
                 with Container(classes="search-container"):
                     yield Input(placeholder="Search for language code", id="language-search")
                     yield Button("Search", variant="primary", id="search-btn")
 
-                with Container(classes="button-container"):
+                with Container(classes="button-row"):
                     yield Button("Refresh Cache", variant="default", id="refresh-btn")
                     yield Button("Show All Songs", variant="success", id="show-all-btn")
+                
+                with Container(classes="button-row"):
+                    yield Button("Analyze Languages", variant="default", id="analyze-languages-btn")
         
         yield Footer()
 
@@ -564,6 +673,9 @@ class SpotifyLanguageApp(App):
             lyrics_files = [f for f in os.listdir("lyrics") if f.endswith(".txt")]
             lyrics_tracks = len(lyrics_files)
         
+        # Get language cache count
+        language_cache_count = len(self.language_cache.get_all_cached_languages())
+        
         self.total_tracks = total_tracks
         self.cached_tracks = cached_tracks
         self.lyrics_tracks = lyrics_tracks
@@ -571,10 +683,12 @@ class SpotifyLanguageApp(App):
         total_display = self.query_one("#total-tracks", Static)
         cached_display = self.query_one("#cached-tracks", Static)
         lyrics_display = self.query_one("#lyrics-tracks", Static)
+        language_display = self.query_one("#language-cache", Static)
         
         total_display.update(f"Total Tracks: {self.total_tracks}")
         cached_display.update(f"Cached Tracks: {self.cached_tracks}")
         lyrics_display.update(f"Tracks with Lyrics: {self.lyrics_tracks}")
+        language_display.update(f"Language Cache: {language_cache_count}")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "refresh-btn":
@@ -583,6 +697,8 @@ class SpotifyLanguageApp(App):
             self.search_language()
         elif event.button.id == "show-all-btn":
             self.show_all_songs()
+        elif event.button.id == "analyze-languages-btn":
+            self.analyze_languages()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "language-search":
@@ -636,15 +752,112 @@ class SpotifyLanguageApp(App):
 
     def search_language(self) -> None:
         search_input = self.query_one("#language-search", Input)
-        search_term = search_input.value.strip()
+        search_term = search_input.value.strip().lower()
         
-        if search_term:
-            self.notify(f"Searching for language: {search_term}")
+        if not search_term:
+            self.notify("Please enter a language to search for", severity="warning")
+            return
+        
+        # Get all cached language mappings
+        cached_languages = self.language_cache.get_all_cached_languages()
+        
+        if not cached_languages:
+            self.notify("No language data found. Click 'Get Languages' first!", severity="warning")
+            return
+        
+        # Find songs matching the language
+        matching_songs = []
+        for song_name, language in cached_languages.items():
+            if search_term in language.lower():
+                matching_songs.append(f"{song_name} ({language})")
+        
+        if matching_songs:
+            # For now, just show a notification with count
+            # You could extend this to show a detailed results screen
+            self.notify(f"Found {len(matching_songs)} songs in language '{search_term}'", severity="information")
+            
+            # Optionally, you could create a results screen here
+            # self.push_screen(LanguageResultsScreen(search_term, matching_songs))
         else:
-            self.notify("Please enter a language to search for")
+            self.notify(f"No songs found for language '{search_term}'", severity="information")
 
     def show_all_songs(self) -> None:
         self.push_screen(AllSongsScreen())
+    
+    def analyze_languages(self) -> None:
+        """Analyze languages for lyrics files that don't have cached results yet"""
+        if not os.path.exists("lyrics"):
+            self.notify("No lyrics folder found!", severity="error")
+            return
+        
+        lyrics_files = [f for f in os.listdir("lyrics") if f.endswith('.txt')]
+        if not lyrics_files:
+            self.notify("No lyrics files found!", severity="error")
+            return
+        
+        # Check how many files need analysis
+        cached_languages = self.language_cache.get_all_cached_languages()
+        files_needing_analysis = []
+        
+        for filename in lyrics_files:
+            song_name = filename[:-4]  # Remove .txt
+            if song_name not in cached_languages:
+                files_needing_analysis.append(filename)
+        
+        if not files_needing_analysis:
+            self.notify("All lyrics files already have language data!", severity="information")
+            return
+        
+        self.notify(f"Analyzing {len(files_needing_analysis)} new files...", severity="information")
+        
+        progress_screen = LanguageProgressScreen()
+        self.push_screen(progress_screen)
+        
+        def language_worker():
+            try:
+                def progress_callback(current, total, status):
+                    if not progress_screen.cancelled:
+                        self.call_from_thread(
+                            progress_screen.update_progress,
+                            current, total, status
+                        )
+                
+                results = self.language_cache.process_all_lyrics(
+                    lyrics_dir="lyrics",
+                    progress_callback=progress_callback
+                )
+                
+                if progress_screen.cancelled:
+                    self.call_from_thread(self.on_language_analysis_complete, False, "Operation cancelled", {})
+                    return
+                
+                # Calculate statistics
+                new_analyses = len(files_needing_analysis)
+                stats = self.language_cache.get_stats()
+                message = f"Language analysis complete! Analyzed {new_analyses} new files."
+                if stats:
+                    top_languages = sorted(stats.items(), key=lambda x: x[1], reverse=True)[:3]
+                    top_lang_str = ", ".join([f"{lang}: {count}" for lang, count in top_languages])
+                    message += f" Top languages in collection: {top_lang_str}"
+                
+                self.call_from_thread(self.on_language_analysis_complete, True, message, results)
+                
+            except Exception as e:
+                self.call_from_thread(self.on_language_analysis_complete, False, f"Error: {str(e)}", {})
+        
+        thread = threading.Thread(target=language_worker)
+        thread.daemon = True
+        thread.start()
+    
+    def on_language_analysis_complete(self, success: bool, message: str, results: dict):
+        """Handle completion of language analysis"""
+        self.pop_screen()
+        self.update_statistics()  # Update stats to show new language cache count
+        
+        if success:
+            self.notify(message, severity="information")
+        else:
+            self.notify(message, severity="error")
 
 
 if __name__ == "__main__":

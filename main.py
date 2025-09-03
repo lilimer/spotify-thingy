@@ -1,6 +1,7 @@
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 from dotenv import load_dotenv
+from langdetect import detect
 import lyricsgenius
 import argparse
 import os
@@ -60,12 +61,20 @@ def refresh_track_cache():
             yield tracks_written, total_tracks
 
 
+def get_language(text):
+    try:
+        return detect(text)
+    except Exception:
+        return "unknown"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Get Spotify tracks by language')
     parser.add_argument('--refresh', action='store_true', help='Refresh the cache')
     args = parser.parse_args()
 
     os.makedirs("lyrics", exist_ok=True)
+    os.makedirs("lyrics/not_found", exist_ok=True)
 
     o = 0
     refresh_cache = args.refresh
@@ -84,6 +93,12 @@ if __name__ == "__main__":
                     break
 
     if os.path.exists("tracknames.txt"):
+        not_found_file = os.path.join("lyrics", "not_found", "tracknames.txt")
+        existing_not_found = set()
+        if os.path.exists(not_found_file):
+            with open(not_found_file, "r") as f:
+                existing_not_found = set(line.strip() for line in f.readlines() if line.strip())
+        
         with open("tracknames.txt", "r") as f:
             lines = f.readlines()
             formatted_lines = [line.strip() for line in lines]
@@ -91,10 +106,14 @@ if __name__ == "__main__":
             for artist, track in artist_track_pairs:
                 safe_filename = f"{artist} - {track}".replace("/", "_").replace("\\", "_")
                 filepath = os.path.join("lyrics", f"{safe_filename}.txt")
-                
-                if os.path.exists(filepath):
+
+                if os.path.exists(filepath) or track in existing_not_found:
                     continue
 
                 song = genius.search_song(track, artist)
                 if song:
                     song.save_lyrics(filename=filepath, extension="txt")
+                else:
+                    with open(not_found_file, "a") as f:
+                        f.write(f"{track}\n")
+                    existing_not_found.add(track)
