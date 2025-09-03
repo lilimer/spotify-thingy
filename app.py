@@ -5,6 +5,8 @@ from textual.widgets import Header, Footer, Static, Button, Input, Label, Collap
 from textual.reactive import reactive
 from textual.screen import Screen
 from textual.timer import Timer
+from textual.message import Message
+from textual import on
 import os
 import threading
 import json
@@ -68,6 +70,105 @@ LANGUAGE_CODES = {
     'zh-cn': 'Chinese (Simplified)',
     'zh-tw': 'Chinese (Traditional)'
 }
+
+
+class LanguageSuggestion(Static):    
+    def __init__(self, language_name: str, language_code: str, search_term: str = "", **kwargs):
+        self.language_name = language_name
+        self.language_code = language_code
+        self.search_term = search_term.lower()
+        
+        display_text = self._create_highlighted_text(language_name, search_term)
+        super().__init__(display_text, **kwargs)
+        self.add_class("language-suggestion")
+    
+    def _create_highlighted_text(self, text: str, search_term: str) -> str:
+        if not search_term:
+            return text
+        
+        text_lower = text.lower()
+        search_lower = search_term.lower()
+        pos = text_lower.find(search_lower)
+        
+        if pos == -1:
+            return text
+        
+        before = text[:pos]
+        match = text[pos:pos + len(search_term)]
+        after = text[pos + len(search_term):]
+        
+        return f"{before}[bold]{match}[/bold]{after}"
+    
+    def on_click(self) -> None:
+        """When clicked, send message to parent to select this language"""
+        self.post_message(LanguageAutocomplete.LanguageSelected(self.language_code, self.language_name))
+
+
+class LanguageAutocomplete(Container):    
+    class LanguageSelected(Message):
+        def __init__(self, language_code: str, language_name: str):
+            super().__init__()
+            self.language_code = language_code
+            self.language_name = language_name
+    
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.visible = False
+        self.add_class("language-autocomplete")
+    
+    def compose(self) -> ComposeResult:
+        with ScrollableContainer(id="suggestions-container"):
+            yield Container(id="suggestions-list")
+    
+    def show_suggestions(self, search_term: str):
+        if not search_term.strip():
+            self.hide_suggestions()
+            return
+        
+        search_lower = search_term.lower().strip()
+        suggestions_list = self.query_one("#suggestions-list", Container)
+        suggestions_list.remove_children()
+        
+        matching_languages = []
+        for code, name in LANGUAGE_CODES.items():
+            if search_lower in name.lower() or search_lower in code.lower():
+                matching_languages.append((name, code))
+        
+        def sort_key(item):
+            name, code = item
+            name_lower = name.lower()
+            code_lower = code.lower()
+            
+            if name_lower == search_lower or code_lower == search_lower:
+                return (0, name) 
+            elif name_lower.startswith(search_lower) or code_lower.startswith(search_lower):
+                return (1, name)
+            else:
+                return (2, name)
+        
+        matching_languages.sort(key=sort_key)
+        if matching_languages:
+            for name, code in matching_languages:
+                suggestion = LanguageSuggestion(name, code, search_term)
+                suggestions_list.mount(suggestion)
+            
+            num_suggestions = len(matching_languages)
+            dynamic_height = min(num_suggestions, 15)
+            
+            suggestions_container = self.query_one("#suggestions-container", ScrollableContainer)
+            suggestions_container.styles.height = dynamic_height
+            
+            self.visible = True
+            self.display = True
+        else:
+            self.hide_suggestions()
+    
+    def hide_suggestions(self):
+        """Hide the suggestions dropdown"""
+        self.visible = False
+        self.display = False
+        suggestions_list = self.query_one("#suggestions-list", Container)
+        suggestions_list.remove_children()
 
 
 class SongItem(Static):
@@ -280,6 +381,202 @@ class ProgressScreen(Screen):
         status_widget = self.query_one("#progress-status", Static)
         status_widget.update("Cancelling...")
         self.app.pop_screen()
+
+
+class LanguageResultsScreen(Screen):
+    
+    def __init__(self, language_term: str, **kwargs):
+        super().__init__(**kwargs)
+        self.language_term = language_term
+        self.all_songs = []
+        self.current_page = 1
+        self.page_size = 20
+        self.total_pages = 1
+        
+    CSS = """
+    LanguageResultsScreen {
+        layout: vertical;
+        background: rgba(0, 0, 0, 0.8);
+        align: center middle;
+    }
+    
+    .modal-container {
+        width: 80%;
+        height: 80%;
+        background: $surface;
+        border: solid $primary;
+        padding: 1;
+        layout: vertical;
+    }
+    
+    .modal-header {
+        height: auto;
+        background: $primary;
+        color: white;
+        text-align: center;
+        text-style: bold;
+        padding: 1;
+        margin-bottom: 1;
+    }
+    
+    .modal-controls {
+        layout: horizontal;
+        height: auto;
+        padding: 1;
+        background: $panel;
+        align: center middle;
+        margin-bottom: 1;
+    }
+    
+    .modal-pagination {
+        layout: horizontal;
+        height: auto;
+        padding: 1;
+        background: $panel;
+        align: center middle;
+        margin-top: 1;
+    }
+    
+    .modal-songs-container {
+        height: 1fr;
+        background: $background;
+        padding: 1;
+        overflow-y: auto;
+        border: solid $accent;
+    }
+    
+    .modal-pagination-info {
+        width: 1fr;
+        text-align: center;
+        content-align: center middle;
+    }
+    
+    .modal-btn {
+        min-width: 12;
+        height: 3;
+        margin: 0 1;
+    }
+    
+    .modal-songs-list {
+        height: auto;
+    }
+    
+    .modal-no-songs {
+        text-align: center;
+        color: $text-muted;
+        margin-top: 5;
+    }
+    """
+    
+    def compose(self) -> ComposeResult:
+        with Container(classes="modal-container"):
+            yield Static(f"Songs in: {self.language_term}", classes="modal-header")
+            
+            with Container(classes="modal-controls"):
+                yield Button("Close", variant="error", id="close-modal-btn", classes="modal-btn")
+            
+            with Container(classes="modal-pagination"):
+                yield Button("◀ Previous", variant="default", id="modal-prev-btn", classes="modal-btn")
+                yield Static("Page 1 of 1", id="modal-page-info", classes="modal-pagination-info")
+                yield Button("Next ▶", variant="default", id="modal-next-btn", classes="modal-btn")
+            
+            with ScrollableContainer(classes="modal-songs-container"):
+                yield Container(id="modal-songs-list", classes="modal-songs-list")
+    
+    def on_mount(self) -> None:
+        self.load_songs()
+    
+    def load_songs(self) -> None:
+        """Load all songs that match the language term"""
+        self.all_songs = []
+        self.track_data_map = {}
+        
+        if os.path.exists("tracknames.json"):
+            try:
+                with open("tracknames.json", "r", encoding="utf-8") as f:
+                    track_data = json.load(f)
+                    
+                search_lower = self.language_term.lower()
+                
+                for key, data in track_data.items():
+                    lang_code = data.get('lang', '').lower()
+                    lang_name = LANGUAGE_CODES.get(data.get('lang', ''), '').lower()
+                    
+                    if search_lower in lang_code or search_lower in lang_name:
+                        display_name = f"{data['artist']} – {data['track']}"
+                        self.all_songs.append(display_name)
+                        self.track_data_map[display_name] = data
+            except Exception as e:
+                self.all_songs = []
+                self.track_data_map = {}
+        
+        self.current_page = 1
+        self.update_pagination_info()
+        self.display_current_page()
+    
+    def update_pagination_info(self) -> None:
+        """Update pagination controls and info"""
+        if not self.all_songs:
+            self.total_pages = 1
+        else:
+            self.total_pages = max(1, (len(self.all_songs) + self.page_size - 1) // self.page_size)
+        
+        self.current_page = max(1, min(self.current_page, self.total_pages))
+        
+        page_info = self.query_one("#modal-page-info", Static)
+        total_songs = len(self.all_songs)
+        page_info.update(f"Page {self.current_page} of {self.total_pages} ({total_songs} songs)")
+        
+        prev_btn = self.query_one("#modal-prev-btn", Button)
+        next_btn = self.query_one("#modal-next-btn", Button)
+        
+        prev_btn.disabled = self.current_page <= 1
+        next_btn.disabled = self.current_page >= self.total_pages
+    
+    def display_current_page(self) -> None:
+        """Display songs for the current page"""
+        songs_list = self.query_one("#modal-songs-list", Container)
+        songs_list.remove_children()
+        
+        if not self.all_songs:
+            no_songs_msg = Static(f"No songs found for '{self.language_term}'", classes="modal-no-songs")
+            songs_list.mount(no_songs_msg)
+            return
+
+        start_idx = (self.current_page - 1) * self.page_size
+        end_idx = min(start_idx + self.page_size, len(self.all_songs))
+        
+        current_page_songs = self.all_songs[start_idx:end_idx]
+        
+        for song in current_page_songs:
+            track_data = self.track_data_map.get(song, {})
+            song_item = SongItem(song, track_data)
+            songs_list.mount(song_item)
+    
+    def go_to_previous_page(self) -> None:
+        if self.current_page > 1:
+            self.current_page -= 1
+            self.update_pagination_info()
+            self.display_current_page()
+    
+    def go_to_next_page(self) -> None:
+        if self.current_page < self.total_pages:
+            self.current_page += 1
+            self.update_pagination_info()
+            self.display_current_page()
+    
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "close-modal-btn":
+            self.app.pop_screen()
+        elif event.button.id == "modal-prev-btn":
+            self.go_to_previous_page()
+        elif event.button.id == "modal-next-btn":
+            self.go_to_next_page()
+    
+    def on_key(self, event) -> None:
+        """Handle ESC key to close modal"""
+        if event.key == "escape":
+            self.app.pop_screen()
 
 
 class AllSongsScreen(Screen):
@@ -605,11 +902,60 @@ class SpotifyLanguageApp(App):
     }
     
     .search-container {
-        layout: horizontal;
+        layout: vertical;
         height: auto;
         padding: 0;
         margin-bottom: 1;
         background: $panel;
+    }
+    
+    .search-input-row {
+        layout: horizontal;
+        height: auto;
+        padding: 0;
+        background: $panel;
+    }
+    
+    .language-autocomplete {
+        display: none;
+        width: 100%;
+        height: auto;
+        max-height: 15;
+        background: $surface;
+        border: solid $primary;
+        border-top: none;
+        margin-top: 0;
+        padding: 0;
+        overflow: hidden;
+    }
+    
+    .language-autocomplete #suggestions-container {
+        height: auto;
+        max-height: 15;
+        padding: 0;
+        scrollbar-size: 1 1;
+        overflow-y: auto;
+    }
+    
+    .language-suggestion {
+        width: 100%;
+        height: 1;
+        min-height: 1;
+        padding: 0 1;
+        margin: 0;
+        background: $surface;
+        color: $text;
+        content-align: left middle;
+    }
+    
+    .language-suggestion:hover {
+        background: $primary 30%;
+        color: white;
+    }
+    
+    .language-suggestion:focus {
+        background: $accent 50%;
+        color: white;
     }
     
     .button-container {
@@ -697,8 +1043,10 @@ class SpotifyLanguageApp(App):
                     yield Static("Language Cache: 0", id="language-cache", classes="stats-item")
             with Container(classes="controls-container"):
                 with Container(classes="search-container"):
-                    yield Input(placeholder="Search for language code", id="language-search")
-                    yield Button("Search", variant="primary", id="search-btn")
+                    with Container(classes="search-input-row"):
+                        yield Input(placeholder="Search for language code", id="language-search")
+                        yield Button("Search", variant="primary", id="search-btn")
+                    yield LanguageAutocomplete(id="language-autocomplete")
 
                 with Container(classes="button-row"):
                     yield Button("Refresh Cache", variant="default", id="refresh-btn")
@@ -847,6 +1195,35 @@ class SpotifyLanguageApp(App):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "language-search":
             self.search_language()
+    
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "language-search":
+            autocomplete = self.query_one("#language-autocomplete", LanguageAutocomplete)
+            if event.value.strip():
+                autocomplete.show_suggestions(event.value)
+            else:
+                autocomplete.hide_suggestions()
+    
+    @on(LanguageAutocomplete.LanguageSelected)
+    def on_language_selected(self, message: LanguageAutocomplete.LanguageSelected) -> None:
+        """Handle language selection from autocomplete"""
+        search_input = self.query_one("#language-search", Input)
+        search_input.value = message.language_name
+        
+        autocomplete = self.query_one("#language-autocomplete", LanguageAutocomplete)
+        autocomplete.hide_suggestions()
+        
+        self.search_language()
+    
+    def on_click(self, event) -> None:
+        """Hide autocomplete when clicking outside of it"""
+        autocomplete = self.query_one("#language-autocomplete", LanguageAutocomplete)
+        search_input = self.query_one("#language-search", Input)
+        
+        if (event.widget != search_input and 
+            not autocomplete.query("#suggestions-list").first() and
+            autocomplete.visible):
+            autocomplete.hide_suggestions()
 
     def refresh_cache(self) -> None:
         if not self.spotify_connected:
@@ -896,19 +1273,13 @@ class SpotifyLanguageApp(App):
 
     def search_language(self) -> None:
         search_input = self.query_one("#language-search", Input)
-        search_term = search_input.value.strip().lower()
+        search_term = search_input.value.strip()
         
         if not search_term:
             self.notify("Please enter a language to search for", severity="warning")
             return
         
-        matching_songs = self.get_tracks_by_language_from_json(search_term)
-        
-        if matching_songs:
-            self.notify(f"Found {len(matching_songs)} songs in language '{search_term}'", severity="information")
-            
-        else:
-            self.notify(f"No songs found for language '{search_term}'", severity="information")
+        self.push_screen(LanguageResultsScreen(search_term))
 
     def show_all_songs(self) -> None:
         self.push_screen(AllSongsScreen())
