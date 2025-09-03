@@ -5,6 +5,7 @@ from langdetect import detect
 import lyricsgenius
 import argparse
 import os
+import json
 
 load_dotenv()
 
@@ -36,29 +37,108 @@ def refresh_track_cache():
 
     initial_results = sp.current_user_saved_tracks(limit=1)
     if not initial_results:
-        return False, "Could not get track count"
-        
-    total_tracks = initial_results['total']
+        return False, "Failed to fetch tracks"
     
+    total_tracks = initial_results['total']
     tracks_written = 0
     o = 0
     
-    with open("tracknames.txt", "w") as f:
-        while True:
-            results = sp.current_user_saved_tracks(offset=o)
-            if not results or not results.get('items'):
-                break
-            
-            for idx, item in enumerate(results['items']):
-                track = item['track']
-                f.write(f"{track['artists'][0]['name']} – {track['name']}\n")
-                tracks_written += 1
-            
-            o += 20
-            if len(results['items']) < 20:
-                break
+    track_data = {}
+    
+    while True:
+        results = sp.current_user_saved_tracks(offset=o, limit=20)
+        if not results or not results.get('items'):
+            break
 
-            yield tracks_written, total_tracks
+        for idx, item in enumerate(results['items']):
+            track = item['track']
+            artist = track['artists'][0]['name']
+            track_name = track['name']
+            key = f"{artist} - {track_name}"
+            
+            track_data[key] = {
+                "artist": artist,
+                "track": track_name,
+                "lang": "UNKNOWN",
+                "fuzzy": None
+            }
+            tracks_written += 1
+        
+        o += 20
+        if not results.get('next'):
+            break
+            
+        yield tracks_written, total_tracks
+
+    with open("tracknames.json", "w", encoding='utf-8') as f:
+        json.dump(track_data, f, indent=2, ensure_ascii=False)
+
+
+def analyze_languages(progress_callback=None):
+    if not os.path.exists("tracknames.json"):
+        return False
+
+    with open("tracknames.json", "r", encoding='utf-8') as f:
+        track_data = json.load(f)
+
+    not_found_file = os.path.join("lyrics", "not_found", "tracknames.txt")
+    not_found_tracks = set()
+    if os.path.exists(not_found_file):
+        with open(not_found_file, "r", encoding='utf-8') as f:
+            not_found_tracks = set(line.strip() for line in f.readlines() if line.strip())
+
+    tracks_to_analyze = []
+    for key, data in track_data.items():
+        if data.get('lang') == 'UNKNOWN':
+            tracks_to_analyze.append((key, data))
+    
+    if not tracks_to_analyze:
+        return True
+    
+    total_tracks = len(tracks_to_analyze)
+    processed = 0
+
+    for key, data in tracks_to_analyze:
+        artist = data['artist']
+        track_name = data['track']
+        safe_filename = f"{artist} - {track_name}".replace("/", "_").replace("\\", "_")
+        filepath = os.path.join("lyrics", f"{safe_filename}.txt")
+        
+        lang_detected = None
+        is_fuzzy = False
+
+        if os.path.exists(filepath):
+            try:
+                with open(filepath, "r", encoding='utf-8') as f:
+                    lyrics_content = f.read()
+                    if lyrics_content.strip():
+                        lang_detected = get_language(lyrics_content)
+            except Exception:
+                pass
+
+        if not lang_detected or lang_detected == "unknown":
+            if track_name in not_found_tracks:
+                try:
+                    lang_detected = get_language(track_name)
+                    is_fuzzy = True
+                except Exception:
+                    lang_detected = "unknown"
+        
+        if lang_detected and lang_detected != "unknown":
+            track_data[key]['lang'] = lang_detected
+            if is_fuzzy:
+                track_data[key]['fuzzy'] = True
+        
+        processed += 1
+
+        if progress_callback:
+            status = f"Analyzing {artist} - {track_name}"
+            progress_callback(processed, total_tracks, status)
+    
+    with open("tracknames.json", "w", encoding='utf-8') as f:
+        json.dump(track_data, f, indent=2, ensure_ascii=False)
+    
+    return True
 
 
 def get_language(text):

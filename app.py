@@ -7,13 +7,73 @@ from textual.screen import Screen
 from textual.timer import Timer
 import os
 import threading
-from main import spotify_ping, genius_ping, refresh_track_cache
-from language_cache import LanguageCache
+import json
+from main import spotify_ping, genius_ping, refresh_track_cache, analyze_languages
+
+
+LANGUAGE_CODES = {
+    'af': 'Afrikaans',
+    'ar': 'Arabic',
+    'bg': 'Bulgarian',
+    'bn': 'Bengali',
+    'ca': 'Catalan',
+    'cs': 'Czech',
+    'cy': 'Welsh',
+    'da': 'Danish',
+    'de': 'German',
+    'el': 'Greek',
+    'en': 'English',
+    'es': 'Spanish',
+    'et': 'Estonian',
+    'fa': 'Persian',
+    'fi': 'Finnish',
+    'fr': 'French',
+    'gu': 'Gujarati',
+    'he': 'Hebrew',
+    'hi': 'Hindi',
+    'hr': 'Croatian',
+    'hu': 'Hungarian',
+    'id': 'Indonesian',
+    'it': 'Italian',
+    'ja': 'Japanese',
+    'kn': 'Kannada',
+    'ko': 'Korean',
+    'lt': 'Lithuanian',
+    'lv': 'Latvian',
+    'mk': 'Macedonian',
+    'ml': 'Malayalam',
+    'mr': 'Marathi',
+    'ne': 'Nepali',
+    'nl': 'Dutch',
+    'no': 'Norwegian',
+    'pa': 'Punjabi',
+    'pl': 'Polish',
+    'pt': 'Portuguese',
+    'ro': 'Romanian',
+    'ru': 'Russian',
+    'sk': 'Slovak',
+    'sl': 'Slovenian',
+    'so': 'Somali',
+    'sq': 'Albanian',
+    'sv': 'Swedish',
+    'sw': 'Swahili',
+    'ta': 'Tamil',
+    'te': 'Telugu',
+    'th': 'Thai',
+    'tl': 'Filipino',
+    'tr': 'Turkish',
+    'uk': 'Ukrainian',
+    'ur': 'Urdu',
+    'vi': 'Vietnamese',
+    'zh-cn': 'Chinese (Simplified)',
+    'zh-tw': 'Chinese (Traditional)'
+}
 
 
 class SongItem(Static):
-    def __init__(self, song_name: str, **kwargs):
+    def __init__(self, song_name: str, track_data: dict = {}, **kwargs):
         self.song_name = song_name
+        self.track_data = track_data or {}
         self.expanded = False
         super().__init__(f"▶ {song_name}", **kwargs)
         self.add_class("song-item")
@@ -26,7 +86,22 @@ class SongItem(Static):
     
     def expand_item(self) -> None:
         self.expanded = True
-        self.update(f"▼ {self.song_name}\n\tsample text")
+        lang_code = self.track_data.get('lang', 'UNKNOWN')
+        artist = self.track_data.get('artist', 'Unknown Artist')
+        track = self.track_data.get('track', 'Unknown Track')
+        fuzzy = self.track_data.get('fuzzy', None)
+
+        lang_name = LANGUAGE_CODES.get(lang_code, lang_code)
+        lang_display = f"{lang_name} ({lang_code})" if lang_code != 'UNKNOWN' else 'UNKNOWN'
+        
+        details = f"▼ {self.song_name}\n"
+        details += f"\tArtist: {artist}\n"
+        details += f"\tTrack: {track}\n"
+        details += f"\tLanguage: {lang_display}\n"
+        if fuzzy:
+            details += f"\tFuzzy: {fuzzy}"
+            
+        self.update(details)
         self.add_class("expanded")
     
     def collapse_item(self) -> None:
@@ -308,12 +383,28 @@ class AllSongsScreen(Screen):
     
     def load_songs(self) -> None:
         self.all_songs = []
-        if os.path.exists("tracknames.txt"):
+        self.track_data_map = {}
+        
+        if os.path.exists("tracknames.json"):
+            try:
+                import json
+                with open("tracknames.json", "r", encoding="utf-8") as f:
+                    track_data = json.load(f)
+                    for key, data in track_data.items():
+                        display_name = f"{data['artist']} – {data['track']}"
+                        self.all_songs.append(display_name)
+                        self.track_data_map[display_name] = data
+            except Exception as e:
+                self.all_songs = []
+                self.track_data_map = {}
+        elif os.path.exists("tracknames.txt"):
             try:
                 with open("tracknames.txt", "r", encoding="utf-8") as f:
                     self.all_songs = [line.strip() for line in f.readlines() if line.strip()]
+                    self.track_data_map = {}
             except Exception as e:
                 self.all_songs = []
+                self.track_data_map = {}
         
         self.filtered_songs = self.all_songs.copy()
         self.current_page = 1
@@ -353,7 +444,8 @@ class AllSongsScreen(Screen):
         current_page_songs = self.filtered_songs[start_idx:end_idx]
         
         for song in current_page_songs:
-            song_item = SongItem(song)
+            track_data = self.track_data_map.get(song, {})
+            song_item = SongItem(song, track_data)
             songs_list.mount(song_item)
     
     def filter_songs(self, search_term: str):
@@ -363,7 +455,13 @@ class AllSongsScreen(Screen):
             search_lower = search_term.lower().strip()
             self.filtered_songs = []
             for song in self.all_songs:
-                if search_lower in song.lower():
+                track_data = self.track_data_map.get(song, {})
+                lang_code = track_data.get('lang', '').lower()
+                lang_name = LANGUAGE_CODES.get(track_data.get('lang', ''), '').lower()
+                
+                if (search_lower in song.lower() or 
+                    search_lower in lang_code or
+                    search_lower in lang_name):
                     self.filtered_songs.append(song)
 
         self.current_page = 1
@@ -582,7 +680,6 @@ class SpotifyLanguageApp(App):
     
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.language_cache = LanguageCache()
 
     def compose(self) -> ComposeResult:
         with ScrollableContainer(classes="main-content"):
@@ -649,6 +746,53 @@ class SpotifyLanguageApp(App):
             spotify_status.add_class("disconnected")
 
 
+    def get_language_stats_from_json(self):
+        if not os.path.exists("tracknames.json"):
+            return {}
+        
+        try:
+            with open("tracknames.json", "r", encoding='utf-8') as f:
+                track_data = json.load(f)
+            
+            stats = {}
+            for data in track_data.values():
+                lang = data.get('lang', 'UNKNOWN')
+                if lang != 'UNKNOWN':
+                    stats[lang] = stats.get(lang, 0) + 1
+            
+            return stats
+        except Exception:
+            return {}
+    
+    def get_language_count_from_json(self):
+        stats = self.get_language_stats_from_json()
+        return sum(stats.values())
+    
+    def get_tracks_by_language_from_json(self, search_term):
+        if not os.path.exists("tracknames.json"):
+            return []
+        
+        try:
+            with open("tracknames.json", "r", encoding='utf-8') as f:
+                track_data = json.load(f)
+            
+            matching_tracks = []
+            search_lower = search_term.lower()
+            
+            for key, data in track_data.items():
+                lang = data.get('lang', '').lower()
+                lang_name = LANGUAGE_CODES.get(data.get('lang', ''), '').lower()
+                
+                if search_lower in lang or search_lower in lang_name:
+                    artist = data.get('artist', '')
+                    track = data.get('track', '')
+                    lang_display = LANGUAGE_CODES.get(data.get('lang', ''), data.get('lang', 'UNKNOWN'))
+                    matching_tracks.append(f"{artist} – {track} ({lang_display})")
+            
+            return matching_tracks
+        except Exception:
+            return []
+
     def update_statistics(self) -> None:
         total_tracks = 0
         if self.spotify_connected:
@@ -660,11 +804,12 @@ class SpotifyLanguageApp(App):
             total_tracks = 0
 
         cached_tracks = 0
-        if os.path.exists("tracknames.txt"):
+        if os.path.exists("tracknames.json"):
             try:
-                with open("tracknames.txt", "r") as f:
-                    lines = f.readlines()
-                    cached_tracks = len([line.strip() for line in lines if line.strip()])
+                import json
+                with open("tracknames.json", "r", encoding='utf-8') as f:
+                    track_data = json.load(f)
+                    cached_tracks = len(track_data)
             except Exception:
                 cached_tracks = 0
 
@@ -673,8 +818,7 @@ class SpotifyLanguageApp(App):
             lyrics_files = [f for f in os.listdir("lyrics") if f.endswith(".txt")]
             lyrics_tracks = len(lyrics_files)
         
-        # Get language cache count
-        language_cache_count = len(self.language_cache.get_all_cached_languages())
+        language_cache_count = self.get_language_count_from_json()
         
         self.total_tracks = total_tracks
         self.cached_tracks = cached_tracks
@@ -758,26 +902,11 @@ class SpotifyLanguageApp(App):
             self.notify("Please enter a language to search for", severity="warning")
             return
         
-        # Get all cached language mappings
-        cached_languages = self.language_cache.get_all_cached_languages()
-        
-        if not cached_languages:
-            self.notify("No language data found. Click 'Get Languages' first!", severity="warning")
-            return
-        
-        # Find songs matching the language
-        matching_songs = []
-        for song_name, language in cached_languages.items():
-            if search_term in language.lower():
-                matching_songs.append(f"{song_name} ({language})")
+        matching_songs = self.get_tracks_by_language_from_json(search_term)
         
         if matching_songs:
-            # For now, just show a notification with count
-            # You could extend this to show a detailed results screen
             self.notify(f"Found {len(matching_songs)} songs in language '{search_term}'", severity="information")
             
-            # Optionally, you could create a results screen here
-            # self.push_screen(LanguageResultsScreen(search_term, matching_songs))
         else:
             self.notify(f"No songs found for language '{search_term}'", severity="information")
 
@@ -785,30 +914,24 @@ class SpotifyLanguageApp(App):
         self.push_screen(AllSongsScreen())
     
     def analyze_languages(self) -> None:
-        """Analyze languages for lyrics files that don't have cached results yet"""
-        if not os.path.exists("lyrics"):
-            self.notify("No lyrics folder found!", severity="error")
+        if not os.path.exists("tracknames.json"):
+            self.notify("No track data found! Run refresh cache first.", severity="error")
             return
         
-        lyrics_files = [f for f in os.listdir("lyrics") if f.endswith('.txt')]
-        if not lyrics_files:
-            self.notify("No lyrics files found!", severity="error")
+        try:
+            with open("tracknames.json", "r", encoding='utf-8') as f:
+                track_data = json.load(f)
+            
+            tracks_needing_analysis = sum(1 for data in track_data.values() if data.get('lang') == 'UNKNOWN')
+            
+            if tracks_needing_analysis == 0:
+                self.notify("All tracks already have language data!", severity="information")
+                return
+        except Exception as e:
+            self.notify(f"Error reading track data: {str(e)}", severity="error")
             return
         
-        # Check how many files need analysis
-        cached_languages = self.language_cache.get_all_cached_languages()
-        files_needing_analysis = []
-        
-        for filename in lyrics_files:
-            song_name = filename[:-4]  # Remove .txt
-            if song_name not in cached_languages:
-                files_needing_analysis.append(filename)
-        
-        if not files_needing_analysis:
-            self.notify("All lyrics files already have language data!", severity="information")
-            return
-        
-        self.notify(f"Analyzing {len(files_needing_analysis)} new files...", severity="information")
+        self.notify(f"Analyzing {tracks_needing_analysis} tracks...", severity="information")
         
         progress_screen = LanguageProgressScreen()
         self.push_screen(progress_screen)
@@ -822,37 +945,34 @@ class SpotifyLanguageApp(App):
                             current, total, status
                         )
                 
-                results = self.language_cache.process_all_lyrics(
-                    lyrics_dir="lyrics",
-                    progress_callback=progress_callback
-                )
+                success, message = analyze_languages(progress_callback=progress_callback)
                 
                 if progress_screen.cancelled:
-                    self.call_from_thread(self.on_language_analysis_complete, False, "Operation cancelled", {})
+                    self.call_from_thread(self.on_language_analysis_complete, False, "Operation cancelled")
                     return
                 
-                # Calculate statistics
-                new_analyses = len(files_needing_analysis)
-                stats = self.language_cache.get_stats()
-                message = f"Language analysis complete! Analyzed {new_analyses} new files."
+                stats = self.get_language_stats_from_json()
                 if stats:
                     top_languages = sorted(stats.items(), key=lambda x: x[1], reverse=True)[:3]
-                    top_lang_str = ", ".join([f"{lang}: {count}" for lang, count in top_languages])
-                    message += f" Top languages in collection: {top_lang_str}"
+                    top_lang_names = []
+                    for lang_code, count in top_languages:
+                        lang_name = LANGUAGE_CODES.get(lang_code, lang_code)
+                        top_lang_names.append(f"{lang_name}: {count}")
+                    top_lang_str = ", ".join(top_lang_names)
+                    message += f" Top languages: {top_lang_str}"
                 
-                self.call_from_thread(self.on_language_analysis_complete, True, message, results)
+                self.call_from_thread(self.on_language_analysis_complete, success, message)
                 
             except Exception as e:
-                self.call_from_thread(self.on_language_analysis_complete, False, f"Error: {str(e)}", {})
+                self.call_from_thread(self.on_language_analysis_complete, False, f"Error: {str(e)}")
         
         thread = threading.Thread(target=language_worker)
         thread.daemon = True
         thread.start()
     
-    def on_language_analysis_complete(self, success: bool, message: str, results: dict):
-        """Handle completion of language analysis"""
+    def on_language_analysis_complete(self, success: bool, message: str):
         self.pop_screen()
-        self.update_statistics()  # Update stats to show new language cache count
+        self.update_statistics()
         
         if success:
             self.notify(message, severity="information")
